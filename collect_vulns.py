@@ -1,28 +1,50 @@
-import requests
+import os
 import time
 import csv
+import requests
 from datetime import datetime, timedelta
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 COMPONENT = "streamlit"
 START_DATE = datetime(2020, 1, 1)
 END_DATE = datetime(2026, 12, 31)
 OUTPUT_CSV = "streamlit_vulnerabilities.csv"
+API_KEY = os.getenv("NVD_API_KEY", "")
+
+def build_session():
+    session = requests.Session()
+    retry = Retry(
+        total=5,
+        backoff_factor=2.0,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+        respect_retry_after_header=True
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    return session
+
+session = build_session()
 
 def fetch_nvd_interval(start, end):
-    """Выгружает CVE из NVD за интервал не более 120 дней."""
     print(f"[*] Запрос NVD: {start.date()} — {end.date()}...")
     url = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    headers = {}
+    if API_KEY:
+        headers["apiKey"] = API_KEY
+
     params = {
         "keywordSearch": COMPONENT,
         "pubStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000+00:00"),
         "pubEndDate": end.strftime("%Y-%m-%dT%H:%M:%S.999+00:00"),
         "resultsPerPage": 2000
     }
+
     try:
-        response = requests.get(url, params=params, timeout=30)
+        response = session.get(url, headers=headers, params=params, timeout=60)
         response.raise_for_status()
-        data = response.json()
-        return data.get("vulnerabilities", [])
+        return response.json().get("vulnerabilities", [])
     except Exception as e:
         print(f"    [!] Ошибка за интервал {start.date()}—{end.date()}: {e}")
         return []
@@ -30,7 +52,7 @@ def fetch_nvd_interval(start, end):
 def fetch_epss(cve_id):
     url = f"https://api.first.org/data/v1/epss?cve={cve_id}"
     try:
-        res = requests.get(url, timeout=10).json()
+        res = session.get(url, timeout=15).json()
         if res.get("data"):
             d = res["data"][0]
             return d.get("epss", ""), d.get("percentile", "")
@@ -63,6 +85,8 @@ def parse_cvss(cve_data):
 
 def main():
     print(f"=== Сбор данных по {COMPONENT} ===")
+    print(f"[*] API-ключ: {'✅ есть' if API_KEY else '❌ нет (лимит 5 запросов/30 сек)'}")
+
     all_vulns = []
     current = START_DATE
     while current < END_DATE:
@@ -71,11 +95,14 @@ def main():
         all_vulns.extend(vulns)
         print(f"    [+] Получено: {len(vulns)} записей.")
         current = chunk_end + timedelta(seconds=1)
-        time.sleep(1)  # Пауза между запросами
+        # Пауза: 6.5 сек без ключа, 1 сек с ключом
+        pause = 1.0 if API_KEY else 6.5
+        print(f"    [~] Пауза {pause} сек...")
+        time.sleep(pause)
 
     print(f"\n[*] Всего найдено: {len(all_vulns)} записей.")
     if not all_vulns:
-        print("Нет данных. Проверьте подключение к NVD.")
+        print("Нет данных.")
         return
 
     headers = [
